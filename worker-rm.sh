@@ -2,9 +2,13 @@
 # worker-rm.sh — remove a worker: kill its tmux session, bring its Compose
 # project down, and remove EVERY per-repo worktree + branch under
 # ~/work/.worktrees/<name>/.
-# Invoked as: limactl shell <vm> -- bash -s -- <name> [force] < worker-rm.sh
+# Invoked as: limactl shell <vm> -- bash -s -- <name> [force] [confirm] < worker-rm.sh
 #   $1 = worker name
 #   $2 = "true" to continue past a failing workspace hook (default "false")
+#   $3 = "check" to only run the preflight: exit 0 when nothing is at risk, or list
+#        the findings, print their fingerprint on stdout and exit 3. Passing that
+#        fingerprint back confirms exactly that list; any later change voids it.
+#        This script arrives on stdin, so the question itself is asked on the host.
 #
 # A workspace may ship ~/work/stack/hooks/worker-rm. It runs after preservation
 # preflight (Phase 1c), including for known orphans with preserved owned branches.
@@ -12,10 +16,11 @@
 #
 # The worker's repos are enumerated from the filesystem; the main repo for each
 # worktree is ~/work/<repo> (same basename). Refuses the WHOLE operation if ANY
-# worktree is dirty, unpushed or unknown (guards all before removing any).
+# worktree is dirty, unpushed, extra or unknown (guards all before removing any).
+# A person can confirm the first three; unknown state is never confirmable.
 #
 # Deletes exactly one branch per repo: worker/<name>, the branch worker-init.sh
-# created. Once preserved, it is deleted even if the agent switched branches,
+# created. It is kept while it has unpushed commits. Once preserved, it is deleted even if the agent switched branches,
 # since worker-init REUSES an existing worker/<name>. Any other branch a worktree ended
 # up on is reported and kept. Compose teardown establishes provenance first and
 # omits -v in built-in teardown; the workspace hook may delete named volumes.
@@ -23,11 +28,18 @@ set -euo pipefail
 
 WORKER_NAME="${1:-}"
 FORCE="${2:-false}"   # "true": continue past a failing workspace hook
+CONFIRM="${3:-}"
 [ -n "$WORKER_NAME" ] || { echo "error: worker name is required" >&2; exit 1; }
 
 # ── Worker-name validation (defense in depth) ─────────────────────────────────
 if ! printf '%s' "$WORKER_NAME" | grep -qE '^[a-z0-9][a-z0-9_-]{0,62}$'; then
   echo "error: invalid worker name '$WORKER_NAME'" >&2
+  exit 1
+fi
+
+if [ -n "$CONFIRM" ] && [ "$CONFIRM" != check ] &&
+   ! printf '%s' "$CONFIRM" | grep -qxE '[0-9a-f]{40}|[0-9a-f]{64}'; then
+  echo "error: invalid confirmation" >&2
   exit 1
 fi
 
@@ -94,7 +106,7 @@ run_workspace_hook() {
 WORKER_DIR="$HOME/work/.worktrees/$WORKER_NAME"
 
 FLOATIE_BRANCH="worker/$WORKER_NAME"
-WTS=() HEAD_TIPS=() HEAD_BACKUPS=() OWNED_TIPS=() OWNED_BACKUPS=()
+WTS=() REPOS=() DIRTY=() HEAD_TIPS=() HEAD_BACKUPS=() OWNED_TIPS=() OWNED_BACKUPS=()
 HOOK_PHASE="pending" TERMINAL_PHASE="pending" STACK_PHASE="pending" PARENT_PHASE="pending"
 COMPLETED="" REMAINING="" FAILED=0
 
@@ -109,14 +121,53 @@ report_phases() {
     echo "==> remaining: ${REMAINING:-unfinished phases above; inspect saved worktrees and owned branches before retrying}"
   fi
 }
-trap report_phases EXIT
+[ "$CONFIRM" = check ] || trap report_phases EXIT
+
+# ── What the preflight found ──────────────────────────────────────────────────
+# ITEMS can be confirmed: each is shown to the person, and FACTS pins the exact
+# state it describes. REFUSALS are states nobody can judge from a list, so they
+# always stop the removal.
+ITEMS=() REFUSALS=() FACTS=""
+add_item() { ITEMS+=("$1"); FACTS="$FACTS$1"$'\n'"$2"$'\n'; }
+refuse() { REFUSALS+=("$1"); }
+
+# Names and commit subjects come from the worker. Drop control characters so they
+# cannot redraw the list a person is about to confirm.
+plain() { LC_ALL=C tr -d '\000-\011\013-\037\177'; }
+
+# First lines of a list, indented, with a count of what was left out.
+excerpt() {
+  local text="$1" line="" shown=0 total=0
+  while IFS= read -r line; do
+    total=$((total + 1))
+    [ "$total" -gt 20 ] || { printf '\n         %s' "$line"; shown=$total; }
+  done <<< "$text"
+  [ "$total" -le "$shown" ] || printf '\n         ... and %s more' "$((total - shown))"
+}
+
+show_findings() {
+  local entry="" number=0
+  {
+    echo "Can't remove worker '$WORKER_NAME' cleanly:"
+    for entry in ${ITEMS[@]+"${ITEMS[@]}"}; do
+      number=$((number + 1))
+      printf '\n  %s. %s\n' "$number" "$entry"
+    done
+    if [ "${#REFUSALS[@]}" -gt 0 ]; then
+      printf '\n  Must be fixed by hand first:\n'
+      for entry in "${REFUSALS[@]}"; do printf '  - %s\n' "$entry"; done
+    fi
+    echo
+  } | plain >&2
+}
 
 # Resolve local preservation evidence without treating a failed probe as zero.
 # Sets REF_TIP and REF_EVIDENCE; the latter records the exact backup refs/tips.
+# Returns 0 when backed up, 2 when readable but not known to be pushed (REF_NOTE
+# and REF_EXCLUDES describe it), 1 when the state is unknown.
 check_ref_preserved() {
-  local repo="$1" ref="$2" branch="" refs="" upstream="" name="" value="" count="" tip=""
-  local excludes=()
-  REF_TIP="" REF_EVIDENCE=""
+  local repo="$1" ref="$2" branch="" refs="" upstream="" name="" value="" count="" tip="" gone=false log=""
+  REF_TIP="" REF_EVIDENCE="" REF_NOTE="" REF_EXCLUDES=()
   REF_TIP=$(git -C "$repo" rev-parse --verify "$ref^{commit}" 2>/dev/null) || return 1
   if [ "$ref" = HEAD ]; then
     if branch=$(git -C "$repo" symbolic-ref --quiet HEAD 2>/dev/null); then
@@ -133,39 +184,78 @@ check_ref_preserved() {
       [ "$name" != "$branch" ] || upstream="$value"
     done <<< "$refs"
   fi
+  refs=""
   if [ -n "$upstream" ]; then
-    refs="$upstream"
-  else
+    # An upstream that no longer exists is a deleted remote branch, not a read error.
+    refs=$(git -C "$repo" for-each-ref --format='%(refname)' "$upstream" 2>/dev/null) || return 1
+    [ -n "$refs" ] || gone=true
+  fi
+  if [ -z "$refs" ]; then
     refs=$(git -C "$repo" for-each-ref --format='%(refname)' refs/remotes/ 2>/dev/null) || return 1
   fi
-  [ -n "$refs" ] || return 1
   while IFS= read -r name; do
     [ -n "$name" ] || continue
     tip=$(git -C "$repo" rev-parse --verify "$name^{commit}" 2>/dev/null) || return 1
-    excludes+=("^$tip")
+    REF_EXCLUDES+=("^$tip")
     REF_EVIDENCE="${REF_EVIDENCE}${name}=${tip};"
   done <<< "$refs"
-  [ "${#excludes[@]}" -gt 0 ] || return 1
-  count=$(git -C "$repo" rev-list --count "$REF_TIP" "${excludes[@]}" -- 2>/dev/null) || return 1
-  [ "$count" = 0 ]
+  count=$(git -C "$repo" rev-list --count "$REF_TIP" ${REF_EXCLUDES[@]+"${REF_EXCLUDES[@]}"} -- 2>/dev/null) || return 1
+  if [ "$count" = 0 ] && [ "$gone" = false ] && [ "${#REF_EXCLUDES[@]}" -gt 0 ]; then return 0; fi
+  REF_NOTE="$count unpushed commit(s)"
+  [ "$gone" = false ] || REF_NOTE="$REF_NOTE, its branch was deleted on the remote"
+  if [ "$count" != 0 ]; then
+    log=$(git -C "$repo" log --no-color --no-decorate --no-show-signature --format='%h %s' \
+      "$REF_TIP" ${REF_EXCLUDES[@]+"${REF_EXCLUDES[@]}"} -- 2>/dev/null) || return 1
+    REF_LOG=$(excerpt "$log")
+  else
+    REF_LOG=""
+  fi
+  return 2
 }
 
 # Enumerate rather than collapsing show-ref errors into "branch absent".
+# Same return codes as check_ref_preserved; an absent branch leaves OWNED_TIP empty.
 owned_branch_tip() {
-  local repo="$1" branch="$2" refs="" ref=""
-  OWNED_TIP="" OWNED_EVIDENCE=""
+  local repo="$1" branch="$2" refs="" ref="" result=0
+  OWNED_TIP="" OWNED_EVIDENCE="" OWNED_PUSHED=true
   refs=$(git -C "$repo" for-each-ref --format='%(refname)' "refs/heads/$branch" 2>/dev/null) || return 1
   while IFS= read -r ref; do
     [ "$ref" = "refs/heads/$branch" ] || continue
-    check_ref_preserved "$repo" "$ref" || return 1
+    check_ref_preserved "$repo" "$ref" || result=$?
+    [ "$result" -ne 1 ] || return 1
     OWNED_TIP="$REF_TIP" OWNED_EVIDENCE="$REF_EVIDENCE"
+    [ "$result" -eq 0 ] || OWNED_PUSHED=false
   done <<< "$refs"
+  return "$result"
 }
 
-# Confirm the exact registered worktree belongs to the expected main clone.
+# Hash everything uncommitted: index, tracked changes, untracked files and links.
+# Names and sizes are not enough, since an agent can edit a file already on the list.
+dirty_hash() (
+  set -o pipefail
+  cd "$1" || exit 1
+  {
+    git ls-files -s | git hash-object --stdin || exit 1
+    git diff --no-ext-diff --no-textconv --no-color --binary HEAD | git hash-object --stdin || exit 1
+    git ls-files -z --others --exclude-standard | git hash-object --stdin || exit 1
+    git ls-files -z --others --exclude-standard |
+      while IFS= read -r -d '' file; do [ -L "$file" ] || printf '%s\0' "$file"; done |
+      xargs -0 git hash-object --no-filters -- /dev/null || exit 1
+    git ls-files -z --others --exclude-standard |
+      while IFS= read -r -d '' file; do
+        [ ! -L "$file" ] || readlink "./$file" || exit 1
+      done || exit 1
+  } 2>/dev/null | git hash-object --stdin
+)
+
+# Confirm the exact registered worktree belongs to the expected main clone, then
+# describe what removing it would lose. Returns 1 with WHY set when that cannot be
+# known. Otherwise WT_NOTES holds the findings (empty when clean and pushed),
+# WT_DIRTY a hash of uncommitted content (empty when none).
 inspect_worktree() {
-  local wt="$1" branch="$2" repo="$HOME/work/${1##*/}" listing="" status="" common="" main_common="" top=""
-  local matches="" gitdir="" backlink="" backlink_dir="" index_entries="" entry=""
+  local wt="$1" repo="$2" branch="$3" listing="" status="" common="" main_common="" top="" result=0
+  local matches="" gitdir="" backlink="" backlink_dir="" index_entries="" entry="" head="" lost="" files=""
+  WHY="unregistered or unknown Git state" WT_NOTES="" WT_DIRTY=""
   [ -d "$wt" ] && [ ! -L "$wt" ] && [ -f "$wt/.git" ] && [ ! -L "$wt/.git" ] || return 1
   [ -d "$repo" ] && [ ! -L "$repo" ] || return 1
   listing=$(git -C "$repo" worktree list --porcelain 2>/dev/null) || return 1
@@ -195,64 +285,129 @@ inspect_worktree() {
   while IFS= read -r entry; do
     # Letters spelled out: under bash 3.2 with a UTF-8 locale, [a-z] also matches uppercase.
     case "$entry" in [abcdefghijklmnopqrstuvwxyzS]" "*)
-      echo "error: '$wt' has index flags that can hide tracked changes." >&2
+      WHY="has index flags that can hide tracked changes"
       return 1 ;;
     esac
   done <<< "$index_entries"
-  status=$(GIT_OPTIONAL_LOCKS=0 git -C "$wt" status --porcelain --untracked-files=all 2>/dev/null) || return 1
-  [ -z "$status" ] || return 1
-  check_ref_preserved "$wt" HEAD || return 1
+  status=$(GIT_OPTIONAL_LOCKS=0 git -C "$wt" -c core.quotePath=true status --porcelain --untracked-files=all 2>/dev/null) || return 1
+  if [ -n "$status" ]; then
+    # Status reports another repository as one directory. Its own commits and edits
+    # would go too, and nothing here has checked them.
+    while IFS= read -r entry; do
+      case "$entry" in '?? '*/|'?? '*/\")
+        WHY="contains another Git repository or worktree that was not checked: ${entry#\?\? }"
+        return 1 ;;
+      esac
+    done <<< "$status"
+    index_entries=$(git -C "$wt" ls-files -s 2>/dev/null) || return 1
+    case $'\n'"$index_entries" in *$'\n160000 '*)
+      WHY="has uncommitted changes and submodules, which are not checked"
+      return 1 ;;
+    esac
+    WT_DIRTY=$(dirty_hash "$wt") || { WHY="has uncommitted files that cannot be read"; return 1; }
+    [ -n "$WT_DIRTY" ] || return 1
+    files=$(printf '%s\n' "$status" | grep -c .) || return 1
+    WT_NOTES="${WT_NOTES}"$'\n'"     $files uncommitted file(s), WILL BE LOST:$(excerpt "$status")"
+  fi
+  check_ref_preserved "$wt" HEAD || result=$?
+  [ "$result" -ne 1 ] || return 1
   HEAD_TIP="$REF_TIP" HEAD_EVIDENCE="$REF_EVIDENCE"
-  owned_branch_tip "$repo" "$branch" || return 1
+  if [ "$result" -eq 2 ]; then
+    head=$(git -C "$wt" symbolic-ref --quiet --short HEAD 2>/dev/null) || head=""
+    if [ -z "$head" ]; then
+      lost=$(git -C "$wt" rev-list --count HEAD ${REF_EXCLUDES[@]+"${REF_EXCLUDES[@]}"} \
+        --not --branches --tags -- 2>/dev/null) || return 1
+      if [ "$lost" = 0 ]; then
+        WT_NOTES="${WT_NOTES}"$'\n'"     ${REF_NOTE}; kept on another branch or tag:$REF_LOG"
+      else
+        WT_NOTES="${WT_NOTES}"$'\n'"     ${REF_NOTE}; $lost on no branch, WILL BE LOST:$REF_LOG"
+      fi
+    elif [ "$head" != "$branch" ]; then  # Floatie's own branch is reported per repository.
+      WT_NOTES="${WT_NOTES}"$'\n'"     ${REF_NOTE}; kept on branch $head:$REF_LOG"
+    fi
+  fi
+  result=0
+  owned_branch_tip "$repo" "$branch" || result=$?
+  [ "$result" -ne 1 ]
+}
+
+# Check registrations as well as directories: a missing/unreadable worktree must
+# not disappear from the inventory and let teardown proceed on a partial set.
+# Floatie creates one worktree per repository, named after it; any other
+# registration below the worker is an extra one an agent added.
+check_registered_inventory() {
+  local worker_dir="$1" owned_branch="$2" entries="" repo="" listing="" line="" registered="" result=0
+  local extras="" kinds=""
+  KNOWN_ORPHAN=false WTS=() REPOS=()
+  entries=$(find "$HOME/work" -mindepth 1 -maxdepth 1 -type d ! -name '.worktrees' -print 2>/dev/null) || return 1
+  while IFS= read -r repo; do
+    [ -n "$repo" ] || continue
+    [ -e "$repo/.git" ] || [ -L "$repo/.git" ] || continue
+    listing=$(git -C "$repo" worktree list --porcelain 2>/dev/null) || {
+      refuse "${repo##*/}: cannot list its worktrees"
+      continue
+    }
+    while IFS= read -r line; do
+      case "$line" in
+        "worktree $worker_dir"|"worktree $worker_dir/"*)
+          registered="${line#worktree }"
+          if [ ! -d "$registered" ] || [ -L "$registered" ]; then
+            refuse "${repo##*/}: worktree is registered but its folder is missing: $registered"
+          elif [ "$registered" = "$worker_dir/${repo##*/}" ]; then
+            kinds="$kinds$registered"$'\t'"$repo"$'\n'
+          else
+            extras="$extras$registered"$'\t'"$repo"$'\n'
+          fi ;;
+      esac
+    done <<< "$listing"
+    result=0
+    owned_branch_tip "$repo" "$owned_branch" || result=$?
+    case "$result" in
+      1) refuse "${repo##*/}: cannot tell whether branch $owned_branch is pushed" ;;
+      2) add_item "${repo##*/}: branch $owned_branch"$'\n'"     ${REF_NOTE}; the branch is kept:$REF_LOG" "$OWNED_TIP" ;;
+    esac
+    [ -z "$OWNED_TIP" ] || KNOWN_ORPHAN=true
+  done <<< "$entries"
+  # Extras first, deepest first: one may sit inside another worktree.
+  extras=$(printf '%s' "$extras" | LC_ALL=C sort -r) || return 1
+  while IFS=$'\t' read -r registered repo; do
+    [ -n "$registered" ] || continue
+    WTS+=("$registered") REPOS+=("$repo")
+  done <<< "$extras"$'\n'"$kinds"
 }
 
 # All filesystem candidates must be recognized, including hidden parent entries.
 # These snapshots authorize only this invocation and are checked again at removal.
 preflight_worker() {
-  local worker_dir="$1" owned_branch="$2" entries="" wt=""
+  local worker_dir="$1" owned_branch="$2" entries="" entry="" wt="" name="" extra="" known="" i=0
   [ ! -L "$HOME/work/.worktrees" ] && [ ! -L "$worker_dir" ] || return 1
   [ -d "$worker_dir" ] && [ -r "$worker_dir" ] && [ -x "$worker_dir" ] || return 1
   check_registered_inventory "$worker_dir" "$owned_branch" || return 1
   entries=$(find "$worker_dir" -mindepth 1 -maxdepth 1 -print 2>/dev/null) || return 1
-  while IFS= read -r wt; do
-    [ -n "$wt" ] || continue
-    if ! inspect_worktree "$wt" "$owned_branch"; then
-      echo "error: cannot preserve '$wt': dirty, unpushed, unregistered or unknown Git state." >&2
-      return 1
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    known=false
+    for wt in ${WTS[@]+"${WTS[@]}"}; do [ "$wt" != "$entry" ] || known=true; done
+    [ "$known" = true ] || refuse "${entry##*/}: not a worktree of a repository in ~/work"
+  done <<< "$entries"
+  for ((i=0; i<${#WTS[@]}; i++)); do
+    wt="${WTS[$i]}" name="${WTS[$i]#"$worker_dir"/}" extra=""
+    [ "$wt" = "$worker_dir/${REPOS[$i]##*/}" ] || extra=" (extra worktree of ${REPOS[$i]##*/})"
+    HEAD_TIP="" HEAD_EVIDENCE="" OWNED_TIP="" OWNED_EVIDENCE=""
+    if ! inspect_worktree "$wt" "${REPOS[$i]}" "$owned_branch"; then
+      refuse "$name: $WHY"
+    elif [ -n "$WT_NOTES" ]; then
+      add_item "$name$extra$WT_NOTES" "$HEAD_TIP $WT_DIRTY"
+    elif [ -n "$extra" ]; then
+      add_item "$name$extra"$'\n'"     nothing uncommitted" "$HEAD_TIP"
     fi
-    WTS+=("$wt")
+    DIRTY+=("$WT_DIRTY")
     HEAD_TIPS+=("$HEAD_TIP") HEAD_BACKUPS+=("$HEAD_EVIDENCE")
     OWNED_TIPS+=("$OWNED_TIP") OWNED_BACKUPS+=("$OWNED_EVIDENCE")
-  done <<< "$entries"
+  done
   # An empty directory is not ownership evidence; only a preserved owned branch
   # can authorize the known-orphan path when no recognized worktrees remain.
   [ "${#WTS[@]}" -gt 0 ] || [ "$KNOWN_ORPHAN" = true ]
-}
-
-# Check registrations as well as directories: a missing/unreadable worktree must
-# not disappear from the inventory and let teardown proceed on a partial set.
-check_registered_inventory() {
-  local worker_dir="$1" owned_branch="$2" entries="" repo="" listing="" line="" registered=""
-  KNOWN_ORPHAN=false
-  entries=$(find "$HOME/work" -mindepth 1 -maxdepth 1 -type d ! -name '.worktrees' -print 2>/dev/null) || return 1
-  while IFS= read -r repo; do
-    [ -n "$repo" ] || continue
-    [ -e "$repo/.git" ] || [ -L "$repo/.git" ] || continue
-    listing=$(git -C "$repo" worktree list --porcelain 2>/dev/null) || return 1
-    while IFS= read -r line; do
-      case "$line" in
-        "worktree $worker_dir"|"worktree $worker_dir/"*)
-          registered="${line#worktree }"
-          if [ "$registered" != "$worker_dir/${repo##*/}" ] ||
-             [ ! -d "$registered" ] || [ -L "$registered" ]; then
-            echo "error: missing or unexpected registered worktree: $registered" >&2
-            return 1
-          fi ;;
-      esac
-    done <<< "$listing"
-    owned_branch_tip "$repo" "$owned_branch" || return 1
-    [ -z "$OWNED_TIP" ] || KNOWN_ORPHAN=true
-  done <<< "$entries"
 }
 
 # With no saved directory, a preserved owned branch identifies a known orphan.
@@ -265,6 +420,7 @@ preflight_orphan() {
 
 if [ -d "$WORKER_DIR" ]; then
   preflight_worker "$WORKER_DIR" "$FLOATIE_BRANCH" || {
+    show_findings
     echo "error: preservation preflight failed; repair or preserve the worker before removal." >&2
     exit 1
   }
@@ -274,6 +430,30 @@ else
     exit 1
   }
 fi
+
+if [ "${#REFUSALS[@]}" -gt 0 ]; then
+  show_findings
+  echo "error: preservation preflight failed; repair or preserve the worker before removal." >&2
+  exit 1
+fi
+if [ "${#ITEMS[@]}" -gt 0 ]; then
+  FINGERPRINT=$(printf '%s' "$FACTS" | git hash-object --stdin) || exit 1
+  if [ "$CONFIRM" = "$FINGERPRINT" ]; then
+    echo "==> removal confirmed for the listed items"
+  else
+    show_findings
+    if [ "$CONFIRM" = check ]; then
+      printf '%s\n' "$FINGERPRINT"
+      exit 3
+    elif [ -n "$CONFIRM" ]; then
+      echo "error: the worker changed after you confirmed. Nothing was removed; run the command again to review it." >&2
+    else
+      echo "error: nothing was removed. Save the work, or run 'floatie worker-rm $WORKER_NAME' in a terminal on the host to confirm." >&2
+    fi
+    exit 1
+  fi
+fi
+[ "$CONFIRM" != check ] || exit 0
 
 if [ "${#WTS[@]}" -eq 0 ]; then
   echo "==> known orphan '$WORKER_NAME'; no saved worktrees, owned branches retained"
@@ -375,9 +555,9 @@ fi
 # ── Phase 3: recheck each worktree immediately before removal ────────────────
 for ((I=0; I<${#WTS[@]}; I++)); do
   WT="${WTS[$I]}"
-  REPO_NAME="${WT##*/}"
-  REPO_PATH="$HOME/work/$REPO_NAME"
-  if ! inspect_worktree "$WT" "$FLOATIE_BRANCH" ||
+  REPO_NAME="${WT#"$WORKER_DIR"/}"
+  REPO_PATH="${REPOS[$I]}"
+  if ! inspect_worktree "$WT" "$REPO_PATH" "$FLOATIE_BRANCH" || [ "$WT_DIRTY" != "${DIRTY[$I]}" ] ||
      [ "$HEAD_TIP" != "${HEAD_TIPS[$I]}" ] || [ "$HEAD_EVIDENCE" != "${HEAD_BACKUPS[$I]}" ] ||
      [ "$OWNED_TIP" != "${OWNED_TIPS[$I]}" ] || [ "$OWNED_EVIDENCE" != "${OWNED_BACKUPS[$I]}" ]; then
     echo "error: [$REPO_NAME] preservation evidence changed or unavailable; worktree and branch retained." >&2
@@ -387,13 +567,28 @@ for ((I=0; I<${#WTS[@]}; I++)); do
   fi
   WT_BRANCH=$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null) || WT_BRANCH=""
   echo "==> [$REPO_NAME] removing worktree $WT"
-  if ! git -C "$REPO_PATH" worktree remove "$WT"; then
+  # Force only for the uncommitted content that was confirmed. Once, not twice: a
+  # locked worktree still refuses.
+  if ! git -C "$REPO_PATH" worktree remove ${WT_DIRTY:+--force} "$WT"; then
     echo "error: [$REPO_NAME] worktree removal failed; path and branch retained (check worktree locks)." >&2
     REMAINING="$REMAINING [$REPO_NAME] worktree and branch;"
     FAILED=1
     continue
   fi
   COMPLETED="$COMPLETED [$REPO_NAME] worktree;"
+
+  if [ -n "$WT_BRANCH" ] && [ "$WT_BRANCH" != "$FLOATIE_BRANCH" ]; then
+    echo "==> [$REPO_NAME] worktree was on '$WT_BRANCH' — not floatie's branch, left in place"
+  fi
+
+  # The owned branch goes with the last of this repository's worktrees.
+  LAST=true
+  for ((J=I+1; J<${#WTS[@]}; J++)); do [ "${REPOS[$J]}" != "$REPO_PATH" ] || LAST=false; done
+  [ "$LAST" = true ] || continue
+  if [ "$OWNED_PUSHED" = false ]; then
+    echo "==> [$REPO_NAME] branch '$FLOATIE_BRANCH' has unpushed commits — left in place"
+    continue
+  fi
 
   # The hook, another process, or removal itself may have changed branch evidence.
   # Only delete after successful removal and another matching preservation probe.
@@ -411,9 +606,6 @@ for ((I=0; I<${#WTS[@]}; I++)); do
       REMAINING="$REMAINING [$REPO_NAME] owned branch;"
       FAILED=1
     fi
-  fi
-  if [ -n "$WT_BRANCH" ] && [ "$WT_BRANCH" != "$FLOATIE_BRANCH" ]; then
-    echo "==> [$REPO_NAME] worktree was on '$WT_BRANCH' — not floatie's branch, left in place"
   fi
 done
 

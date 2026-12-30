@@ -55,10 +55,11 @@ free space cannot be measured. It does not fix a full disk.
 
 Floatie looks for unsaved work first:
 
-- `worker-rm` refuses when a worktree has uncommitted changes, commits that are
-  not pushed, or a Git state it cannot read. That includes Git flags that hide
+- `worker-rm` lists uncommitted files, commits that are not pushed and extra
+  worktrees, then asks. Only `yes` continues. Without a terminal it refuses.
+  It always refuses a Git state it cannot read, including Git flags that hide
   changes to tracked files. `true` only skips a failing workspace hook; it never
-  skips these checks.
+  skips these checks or the question.
 - `destroy` and `rebuild` refuse when any repository or worktree in the VM has
   uncommitted or unpushed work. `true` skips that check and can lose work.
 - A stopped VM may be started to run the check. It stays running if the check
@@ -67,7 +68,8 @@ Floatie looks for unsaved work first:
   Compose project may already be gone. Look at what is left before you retry.
 - Floatie's own Compose teardown keeps volumes. Your `worker-rm` hook may delete
   them.
-- Branches other than `worker/<name>` are kept.
+- Branches other than `worker/<name>` are kept. `worker/<name>` is kept too while
+  it has commits that are not pushed.
 
 [Removing a worker](architecture.md#removing-a-worker) explains the checks.
 

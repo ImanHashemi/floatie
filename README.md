@@ -80,7 +80,7 @@ floatie worker fix-login      # new worker with every repository, then attach to
 floatie worker docs api       # new worker with only the `api` repository
 floatie workers               # list workers and whether their terminal is live
 floatie attach fix-login      # reconnect to a worker's terminal
-floatie worker-rm fix-login   # remove it; refuses while work is uncommitted or unpushed
+floatie worker-rm fix-login   # remove it; asks first when work would be lost
 ```
 
 A worker lives at `~/work/.worktrees/<name>/<repo>` on branch `worker/<name>`.

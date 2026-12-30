@@ -24,7 +24,10 @@ Setup (host, in order)
 Worker maintenance
   floatie worker-rm <name> [true|false] remove preserved worker: hook, terminal, stack, worktrees/owned branch
                                       default false; true bypasses only a failing workspace hook
-  • Refuses dirty, unpublished or unknown Git state, including flags hiding tracked changes.
+  • In a terminal, lists uncommitted files, unpushed commits and extra worktrees, then asks;
+    only "yes" continues, and only for that exact list. Without a terminal it refuses.
+    Unknown Git state always refuses, including flags hiding tracked changes.
+    Branches with unpushed commits are kept, worker/<name> included.
     Hook/terminal/stack effects can remain after failure; no rollback. Built-in teardown
     omits -v; workspace hooks may delete named volumes. Unrelated branches are retained.
   • New names: lowercase letter/digit first, then [a-z0-9_-], at most 63 characters.

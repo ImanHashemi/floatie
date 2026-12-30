@@ -680,7 +680,25 @@ worker-rm worker_name force="false":
     esac
 
     echo "==> floatie worker-rm: removing worker '$WORKER' from VM '$VM'"
-    limactl shell "$VM" -- bash -s -- "$WORKER" "$FORCE" < {{ quote(justfile_directory()) }}/worker-rm.sh
+    remove() {
+        limactl shell "$VM" -- bash -s -- "$WORKER" "$FORCE" ${1:+"$1"} < {{ quote(justfile_directory()) }}/worker-rm.sh
+    }
+    # In a terminal, list what would be lost and ask. The answer is tied to that exact
+    # list: the guest refuses it when anything changed meanwhile. Without a terminal
+    # nobody can review the list, so the guest prints it and refuses.
+    CONFIRM=""
+    if [ -t 0 ] && [ -t 1 ]; then
+        STATUS=0
+        CONFIRM=$(remove check) || STATUS=$?
+        if [ "$STATUS" -eq 0 ]; then
+            CONFIRM=""
+        else
+            printf '%s' "$CONFIRM" | grep -qxE '[0-9a-f]{40}|[0-9a-f]{64}' || exit "$STATUS"
+            read -r -p 'Remove the worker anyway and delete what is listed? Type "yes": ' ANSWER || ANSWER=""
+            [ "$ANSWER" = yes ] || { echo; echo "Cancelled. Nothing was removed."; exit 1; }
+        fi
+    fi
+    remove "$CONFIRM"
 
 # Re-apply (or relax) the egress firewall from workspace.yml.
 # Usage:

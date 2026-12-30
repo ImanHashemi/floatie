@@ -57,7 +57,7 @@ def safe_path(bindir):
     utilities.mkdir(exist_ok=True)
     for name in (
         "bash", "sh", "env", "git", "basename", "dirname", "cat", "find",
-        "grep", "sed", "sort", "tr", "wc", "mkdir", "rm", "rmdir",
+        "grep", "sed", "sort", "tr", "wc", "mkdir", "rm", "rmdir", "xargs", "readlink",
     ):
         link = utilities / name
         if not link.exists():
