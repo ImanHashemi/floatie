@@ -74,12 +74,24 @@ again never adds repositories on its own.
 
 ## Removing a worker
 
-`floatie worker-rm <name>` checks every worktree before it removes anything. It
-refuses when it finds:
+`floatie worker-rm <name>` checks every worktree before it removes anything. In a
+terminal it lists these and asks whether to continue:
 
-- uncommitted or untracked files,
-- commits that are not pushed,
+- uncommitted or untracked files. They are lost.
+- commits that are not pushed. They stay on their branch, and the branch is kept.
+  Commits on no branch are lost, and the list says so.
+- extra worktrees: any besides the one per repository that Floatie creates.
+
+Only `yes` continues, and it covers exactly the list you saw. When anything on it
+changes before the removal starts, Floatie stops and shows the new list. Without a
+terminal, as in the UI or a script, it prints the list and refuses.
+
+Files that Git ignores are not listed. They go with the worktree.
+
+It always refuses, without asking, when it finds:
+
 - Git flags that hide changes to tracked files,
+- another Git repository inside a worktree, or a file next to the worktrees,
 - a Git state it cannot read. Unknown is never treated as clean.
 
 Then it runs, in this order:
@@ -98,7 +110,9 @@ About the hook:
   nothing else.
 
 Floatie only takes down a Compose project it can tie to this worker. Its
-teardown keeps volumes; your hook may delete them. Other branches are kept.
+teardown keeps volumes; your hook may delete them. Other branches are kept. So is
+`worker/<name>` while it has commits that are not pushed; a new worker with that
+name continues on it.
 
 ## Stopping and deleting the VM
 

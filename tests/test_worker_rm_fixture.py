@@ -14,7 +14,7 @@ def mixed_path(tmp_path, monkeypatch):
     mixed.mkdir()
     for name in (
         "bash", "sh", "env", "git", "basename", "dirname", "cat", "find",
-        "grep", "sed", "sort", "tr", "wc", "mkdir", "rm", "rmdir",
+        "grep", "sed", "sort", "tr", "wc", "mkdir", "rm", "rmdir", "xargs", "readlink",
     ):
         executable = shutil.which(name)
         assert executable is not None, f"missing test utility: {name}"
